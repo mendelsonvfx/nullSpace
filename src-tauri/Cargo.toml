@@ -1,6 +1,6 @@
 [package]
 name = "nullspace"
-version = "1.9.65"
+version = "1.9.66"
 edition = "2021"
 authors = ["Oleg Mendelson"]
 license = "GPL-3.0-or-later"

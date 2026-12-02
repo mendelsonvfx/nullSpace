@@ -36,10 +36,19 @@ use walkdir::WalkDir;
 // Global state for file watcher
 struct WatcherHandle {
     shutdown: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+    /// Folders it holds open: a folder move that touches them waits for the watcher to stop
+    watched: Vec<PathBuf>,
+    // To start it again after such a move
+    app: tauri::AppHandle,
+    project_path: String,
+    auto_delete_backups: bool,
 }
 
 lazy_static! {
     static ref WATCHER_HANDLE: Mutex<Option<WatcherHandle>> = Mutex::new(None);
+    /// Threads of stopped or replaced watchers that may still be closing their folders
+    static ref RETIRING_WATCHERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 }
 
 // Embedded After Effects template
@@ -792,8 +801,12 @@ fn owner_hwnd(window: &tauri::Window) -> isize {
 
 /// Moves user files to the Recycle Bin in one shell operation, off the async runtime threads.
 /// Err(trash::CANCELLED) when the user declined a Windows prompt: the caller must change nothing.
+/// The project watcher is released for the move (a folder it holds open can't go to the Recycle Bin)
 async fn trash_paths(paths: Vec<PathBuf>, owner: isize) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || trash::move_to_trash(paths, owner))
+    tauri::async_runtime::spawn_blocking(move || {
+        let moved = paths.clone();
+        with_watcher_released(&moved, || trash::move_to_trash(paths, owner))
+    })
         .await
         .map_err(|e| format!("Moving to the Recycle Bin failed: {}", e))?
         .map_err(String::from)
@@ -906,8 +919,13 @@ async fn rename_project_folder(old_path: String, new_path: String) -> Result<Str
         return Err(format!("Folder already exists: {}", new_path));
     }
 
-    fs::rename(&old, &new_p)
-        .map_err(|e| format!("Failed to rename project folder: {}", e))?;
+    // The open project's watcher holds folders inside it: released for the rename
+    tauri::async_runtime::spawn_blocking(move || {
+        with_watcher_released(&[old.clone()], || fs::rename(&old, &new_p))
+    })
+    .await
+    .map_err(|e| format!("Failed to rename project folder: {}", e))?
+    .map_err(|e| format!("Failed to rename project folder: {}", e))?;
 
     Ok(new_path)
 }
@@ -4150,8 +4168,51 @@ fn classify_watch_path(project_dir: &Path, path: &Path) -> (bool, bool) {
 
 #[cfg(test)]
 mod watch_tests {
-    use super::classify_watch_path;
+    use super::{classify_watch_path, is_same_or_parent};
     use std::path::Path;
+
+    #[test]
+    fn moves_that_touch_watched_folders() {
+        let blender = Path::new(r"E:\Projects\Personal\Proj\Blender");
+        // The project, the watched folder itself, the category: the watcher must let go
+        assert!(is_same_or_parent(Path::new(r"E:\Projects\Personal\Proj"), blender));
+        assert!(is_same_or_parent(Path::new(r"E:\Projects\Personal\Proj\Blender"), blender));
+        assert!(is_same_or_parent(Path::new(r"E:\Projects\Personal"), blender));
+        // Case, slashes and a trailing separator don't matter
+        assert!(is_same_or_parent(Path::new("e:/projects/personal/proj/"), blender));
+        // Inside the watched folder, another project, a prefix-only name: no
+        assert!(!is_same_or_parent(Path::new(r"E:\Projects\Personal\Proj\Blender\SC01"), blender));
+        assert!(!is_same_or_parent(Path::new(r"E:\Projects\Personal\Other"), blender));
+        assert!(!is_same_or_parent(Path::new(r"E:\Projects\Personal\Pro"), blender));
+        assert!(!is_same_or_parent(Path::new(""), blender));
+    }
+
+    /// Why deleting / renaming the open project failed: a directory can't be moved while a watch handle
+    /// is open inside it. unwatch + configure (acknowledged in order) closes the handles synchronously
+    #[test]
+    fn watcher_handle_blocks_moving_project_until_released() {
+        use notify_debouncer_mini::{new_debouncer, notify::{Config, RecursiveMode}};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!("nullspace_watch_move_{}", uuid::Uuid::new_v4().simple()));
+        let project = root.join("Proj");
+        let moved = root.join("ProjMoved");
+        let blender = project.join("Blender");
+        std::fs::create_dir_all(&blender).expect("dir");
+        std::fs::write(blender.join("a.txt"), b"x").expect("write");
+
+        let mut debouncer = new_debouncer(Duration::from_millis(500), |_| {}).expect("debouncer");
+        debouncer.watcher().watch(&blender, RecursiveMode::Recursive).expect("watch");
+
+        assert!(std::fs::rename(&project, &moved).is_err(), "moving a folder with a watched subfolder must fail");
+
+        debouncer.watcher().unwatch(&blender).expect("unwatch");
+        let _ = debouncer.watcher().configure(Config::default());
+        std::fs::rename(&project, &moved).expect("released watch: the move goes through");
+
+        drop(debouncer);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn classify(path: &str) -> (bool, bool) {
         classify_watch_path(Path::new(r"E:\P\Proj"), Path::new(path))
@@ -4207,11 +4268,28 @@ async fn start_watching_project(
     project_path: String,
     auto_delete_backups: bool,
 ) -> Result<(), String> {
-    // Stop old watcher if exists
-    stop_watching_project().await?;
+    // Replace the old watcher (it finishes closing its folders on its own thread)
+    let mut guard = WATCHER_HANDLE.lock();
+    retire_watcher(guard.take());
+    *guard = Some(spawn_watcher(app_handle, project_path, auto_delete_backups));
+    Ok(())
+}
 
-    let project_dir = PathBuf::from(&project_path);
-    let software_folders = SOFTWARE_FOLDERS;
+/// Folders of a project the watcher holds open: software folders, _GlobalAssets, _GlobalCompose,
+/// Render and AfterEffects/Output — those that exist now
+fn watched_project_dirs(project_dir: &Path) -> Vec<PathBuf> {
+    SOFTWARE_FOLDERS
+        .iter()
+        .chain(["_GlobalAssets", "_GlobalCompose", "Render"].iter())
+        .map(|folder| project_dir.join(folder))
+        .chain(std::iter::once(project_dir.join("AfterEffects").join("Output")))
+        .filter(|dir| dir.exists())
+        .collect()
+}
+
+fn spawn_watcher(app_handle: tauri::AppHandle, project_path: String, auto_delete_backups: bool) -> WatcherHandle {
+    let watched = watched_project_dirs(Path::new(&project_path));
+    let watched_clone = watched.clone();
 
     // Create shutdown signal
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -4312,61 +4390,117 @@ async fn start_watching_project(
             }
         };
 
-        // Watch each software folder
-        for software_folder in &software_folders {
-            let software_dir = project_dir.join(software_folder);
-            if software_dir.exists() {
-                let _ = debouncer.watcher().watch(&software_dir, RecursiveMode::Recursive);
-            }
-        }
-
-        // Watch asset and compose folders
-        for special_folder in &["_GlobalAssets", "_GlobalCompose"] {
-            let special_dir = project_dir.join(special_folder);
-            if special_dir.exists() {
-                let _ = debouncer.watcher().watch(&special_dir, RecursiveMode::Recursive);
-            }
-        }
-
-        // Also watch Render folders for output files
-        let render_dir = project_dir.join("Render");
-        if render_dir.exists() {
-            let _ = debouncer.watcher().watch(&render_dir, RecursiveMode::Recursive);
-        }
-
-        // Watch AfterEffects/Output folder
-        let ae_output_dir = project_dir.join("AfterEffects").join("Output");
-        if ae_output_dir.exists() {
-            let _ = debouncer.watcher().watch(&ae_output_dir, RecursiveMode::Recursive);
+        for dir in &watched_clone {
+            let _ = debouncer.watcher().watch(dir, RecursiveMode::Recursive);
         }
 
         // Loop with shutdown check
         while !shutdown_clone.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
+
+        // Close the folder handles before the thread ends: notify answers `configure` only after it has
+        // processed the `unwatch` calls before it, so once this returns nothing in the project is open
+        for dir in &watched_clone {
+            let _ = debouncer.watcher().unwatch(dir);
+        }
+        let _ = debouncer.watcher().configure(notify_debouncer_mini::notify::Config::default());
     });
 
-    // Detach the thread (JoinHandle dropped here) — it exits when shutdown flag is set
-    drop(thread);
+    WatcherHandle { shutdown, thread, watched, app: app_handle, project_path, auto_delete_backups }
+}
 
-    // Store shutdown signal so stop_watching_project can signal the thread
-    let mut handle = WATCHER_HANDLE.lock();
-    *handle = Some(WatcherHandle { shutdown });
-    Ok(())
+/// Signals a watcher to stop without waiting; its thread is kept so a folder move can wait for it
+fn retire_watcher(handle: Option<WatcherHandle>) {
+    if let Some(handle) = handle {
+        handle.shutdown.store(true, Ordering::Relaxed);
+        let mut retiring = RETIRING_WATCHERS.lock();
+        retiring.retain(|thread| !thread.is_finished());
+        retiring.push(handle.thread);
+    }
 }
 
 #[tauri::command]
 async fn stop_watching_project() -> Result<(), String> {
-    let mut handle_guard = WATCHER_HANDLE.lock();
-
-    if let Some(handle) = handle_guard.take() {
-        handle.shutdown.store(true, Ordering::Relaxed);
-        // JoinHandle is dropped here — this detaches (does NOT kill) the thread.
-        // The thread reads the flag every 100ms and exits on its own.
-        // Not waiting avoids blocking the Tokio executor thread.
-    }
-
+    // Doesn't wait: the thread reads the flag every 100 ms and exits on its own
+    retire_watcher(WATCHER_HANDLE.lock().take());
     Ok(())
+}
+
+/// A watcher stopped for a folder move, restarted afterwards with the same settings
+struct PausedWatcher {
+    app: tauri::AppHandle,
+    project_path: String,
+    auto_delete_backups: bool,
+}
+
+/// `path` is `dir` or one of its parent folders (Windows paths compare case-insensitively)
+fn is_same_or_parent(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| -> Vec<String> {
+        let normalized = p.to_string_lossy().replace('/', "\\");
+        Path::new(normalized.trim_end_matches('\\'))
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let p = lower(path);
+    let d = lower(dir);
+    !p.is_empty() && p.len() <= d.len() && d[..p.len()] == p[..]
+}
+
+/// Before moving folders (Recycle Bin, rename): Windows refuses to move a folder while a handle inside it
+/// is open ("access denied" / "You need administrator permission"). Stops the watcher if it holds one of
+/// the moved folders or a folder inside them, and waits until every watcher thread has closed its handles.
+/// Blocking (≤ ~100 ms): call from a blocking thread
+fn release_watcher_for(moved: &[PathBuf]) -> Option<PausedWatcher> {
+    let paused = {
+        let mut guard = WATCHER_HANDLE.lock();
+        let holds_moved = guard.as_ref().map_or(false, |handle| {
+            moved.iter().any(|m| handle.watched.iter().any(|dir| is_same_or_parent(m, dir)))
+        });
+        if holds_moved { guard.take() } else { None }
+    };
+
+    let paused = paused.map(|handle| {
+        handle.shutdown.store(true, Ordering::Relaxed);
+        let _ = handle.thread.join();
+        PausedWatcher { app: handle.app, project_path: handle.project_path, auto_delete_backups: handle.auto_delete_backups }
+    });
+
+    // Watchers replaced or stopped moments ago may still be closing their folders
+    let retiring: Vec<_> = RETIRING_WATCHERS.lock().drain(..).collect();
+    for thread in retiring {
+        let _ = thread.join();
+    }
+    paused
+}
+
+/// After the move: watches the project again if it is still there and nothing else started a watcher
+/// meanwhile, then asks the UI to re-read what may have changed while the watcher was off.
+/// A moved project (renamed, deleted) is left alone: the UI starts a watcher for its new path
+fn resume_watcher(paused: Option<PausedWatcher>) {
+    let Some(paused) = paused else { return };
+    if !Path::new(&paused.project_path).is_dir() {
+        return;
+    }
+    let app = paused.app.clone();
+    {
+        let mut guard = WATCHER_HANDLE.lock();
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(spawn_watcher(paused.app, paused.project_path, paused.auto_delete_backups));
+    }
+    let _ = app.emit_all("output-changed", ());
+    let _ = app.emit_all("version-changed", ());
+}
+
+/// Runs a folder move with the project watcher released (see `release_watcher_for`)
+fn with_watcher_released<T>(moved: &[PathBuf], operation: impl FnOnce() -> T) -> T {
+    let paused = release_watcher_for(moved);
+    let result = operation();
+    resume_watcher(paused);
+    result
 }
 
 #[tauri::command]
@@ -6486,8 +6620,13 @@ async fn rename_category_folder(
     let new_path = PathBuf::from(&projects_dir).join(&new_name);
 
     if old_path.exists() {
-        fs::rename(&old_path, &new_path)
-            .map_err(|e| format!("Failed to rename category folder: {}", e))?;
+        // The open project may be inside: its watcher is released for the rename
+        tauri::async_runtime::spawn_blocking(move || {
+            with_watcher_released(&[old_path.clone()], || fs::rename(&old_path, &new_path))
+        })
+        .await
+        .map_err(|e| format!("Failed to rename category folder: {}", e))?
+        .map_err(|e| format!("Failed to rename category folder: {}", e))?;
     }
 
     Ok(())
@@ -6566,17 +6705,25 @@ async fn move_projects_to_category(
     fs::create_dir_all(&to_path)
         .map_err(|e| format!("Failed to create target folder: {}", e))?;
 
-    // Move all subfolders (projects) - category is determined by folder, not metadata
+    // Move all subfolders (projects) - category is determined by folder, not metadata.
+    // The open project may be among them: its watcher is released for the moves
     if from_path.exists() {
-        if let Ok(entries) = fs::read_dir(&from_path) {
-            for entry in entries.flatten() {
-                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    let dest = to_path.join(entry.file_name());
-                    fs::rename(entry.path(), &dest)
-                        .map_err(|e| format!("Failed to move project: {}", e))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            with_watcher_released(&[from_path.clone()], || -> Result<(), String> {
+                if let Ok(entries) = fs::read_dir(&from_path) {
+                    for entry in entries.flatten() {
+                        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            let dest = to_path.join(entry.file_name());
+                            fs::rename(entry.path(), &dest)
+                                .map_err(|e| format!("Failed to move project: {}", e))?;
+                        }
+                    }
                 }
-            }
-        }
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| format!("Failed to move projects: {}", e))??;
     }
 
     Ok(())
